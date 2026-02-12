@@ -1,0 +1,815 @@
+\documentclass[11pt,a4paper]{article}
+
+% ── Packages ──────────────────────────────────────────────────────────
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{cleveref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{siunitx}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, calc, fit, backgrounds}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=green!50!black,
+    urlcolor=blue!70!black
+}
+
+% ── Listings style ────────────────────────────────────────────────────
+\lstset{
+    language=Python,
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue!70!black}\bfseries,
+    commentstyle=\color{green!50!black}\itshape,
+    stringstyle=\color{red!60!black},
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    numbersep=5pt,
+    frame=single,
+    breaklines=true,
+    captionpos=b,
+    tabsize=4
+}
+
+% ── Math shortcuts ────────────────────────────────────────────────────
+\newcommand{\Psi}{\varPsi}
+\newcommand{\pd}[2]{\frac{\partial #1}{\partial #2}}
+\newcommand{\pdd}[2]{\frac{\partial^{2} #1}{\partial #2^{2}}}
+\newcommand{\pddm}[3]{\frac{\partial^{2} #1}{\partial #2 \,\partial #3}}
+\newcommand{\bF}{\bm{F}}
+\newcommand{\bC}{\bm{C}}
+\newcommand{\bS}{\bm{S}}
+\newcommand{\bP}{\bm{P}}
+\newcommand{\bI}{\bm{I}}
+\newcommand{\R}{\mathbb{R}}
+
+% ══════════════════════════════════════════════════════════════════════
+\title{%
+    \textbf{Invariant-based Constitutive Neural Networks\\
+    for Hyperelastic Material Characterisation}
+}
+\author{%
+    Physics-Informed Machine Learning Project Report
+}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ── Abstract ──────────────────────────────────────────────────────────
+\begin{abstract}
+This report presents the design, implementation, and validation of an
+Invariant-based Constitutive Neural Network (ICNN) for modelling the
+mechanical behaviour of incompressible hyperelastic materials.
+A feedforward neural network is trained to learn the strain energy
+density function $\Psi(I_{1},I_{2})$ and its partial derivatives from
+Treloar's classical experimental data on vulcanised rubber.
+The training procedure embeds physical constraints---convexity of the
+energy function and symmetry of its Hessian---directly into the loss
+function, ensuring thermodynamic consistency.
+The framework is implemented in PyTorch with support for transfer
+learning, ensemble training, and automated validation against three
+standard deformation modes: uniaxial tension~(UT), equibiaxial
+tension~(ET), and pure shear~(PS).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Introduction}
+\label{sec:intro}
+
+Hyperelastic constitutive models describe the stress--strain response of
+rubber-like materials through a stored strain energy density function
+$\Psi$.  Classical phenomenological models---such as Neo-Hookean,
+Mooney--Rivlin, and Yeoh---express $\Psi$ as an explicit function of
+the strain invariants $I_{1}$ and $I_{2}$ of the right Cauchy--Green
+tensor~$\bC$.  While these models are analytically tractable, they
+require \emph{a priori} selection of a functional form and may fail to
+capture the behaviour of real materials across the full range of
+deformation.
+
+Data-driven and neural-network-based approaches offer an alternative:
+the network learns the mapping
+$\Psi : (I_{1},I_{2}) \to \R$ directly from experimental
+stress--stretch data, without prescribing the functional form.  The
+challenge is to ensure that the learned energy function satisfies
+fundamental physical requirements---in particular, \emph{polyconvexity}
+(or at minimum convexity with respect to the invariants) and
+\emph{material frame indifference}---so that the resulting constitutive
+model remains stable and physically meaningful.
+
+This project implements an \textbf{Invariant-based Constitutive Neural
+Network (ICNN)} that:
+\begin{enumerate}[nosep]
+    \item takes normalised invariants $(I_{1},I_{2})$ as input;
+    \item outputs the strain energy $\Psi$ together with its first
+          partial derivatives $\partial\Psi/\partial I_{1}$ and
+          $\partial\Psi/\partial I_{2}$;
+    \item enforces convexity via constrained output squaring and
+          leading-principal-minor penalties;
+    \item is validated against Treloar's experimental data for uniaxial
+          tension, equibiaxial tension, and pure shear.
+\end{enumerate}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Theoretical Background}
+\label{sec:theory}
+
+\subsection{Kinematics of Finite Deformations}
+
+The deformation of a body is described by the deformation gradient
+\begin{equation}
+    \bF = \pd{\bm{x}}{\bm{X}},
+    \qquad
+    J = \det\bF > 0,
+\end{equation}
+where $\bm{X}$ and $\bm{x}$ denote material and spatial coordinates,
+respectively.  For \emph{incompressible} materials the constraint
+$J = \det\bF = 1$ holds.
+
+The right Cauchy--Green deformation tensor and its invariants are
+\begin{equation}
+    \bC = \bF^{\!\top}\bF,
+    \qquad
+    I_{1} = \mathrm{tr}\,\bC,
+    \qquad
+    I_{2} = \tfrac{1}{2}\!\bigl(I_{1}^{2} - \mathrm{tr}\,\bC^{2}\bigr),
+    \qquad
+    I_{3} = \det\bC = 1.
+\end{equation}
+
+\subsection{Test-Specific Deformation Gradients}
+
+For each experimental test mode the deformation gradient takes a
+specific diagonal form under the assumption of incompressibility
+($\lambda_{1}\lambda_{2}\lambda_{3}=1$):
+
+\begin{table}[h]
+\centering
+\caption{Deformation gradient components for the three test modes.}
+\label{tab:deformation}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Test mode} & $\lambda_{1}$ & $\lambda_{2}$ & $\lambda_{3}$ \\
+\midrule
+Uniaxial Tension (UT)    & $\lambda$ & $1/\sqrt{\lambda}$ & $1/\sqrt{\lambda}$ \\
+Equibiaxial Tension (ET) & $\lambda$ & $\lambda$          & $1/\lambda^{2}$ \\
+Pure Shear (PS)          & $\lambda$ & $1/\lambda$        & $1$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Hyperelastic Constitutive Law}
+
+For an incompressible hyperelastic material the second Piola--Kirchhoff
+stress is
+\begin{equation}
+    \bS = 2\,\pd{\Psi}{I_{1}}\,\bI
+        + 2\,\pd{\Psi}{I_{2}}\bigl(I_{1}\,\bI - \bC\bigr)
+        + p\,\bC^{-1},
+    \label{eq:S}
+\end{equation}
+where $p$ is the hydrostatic pressure enforcing incompressibility,
+determined from the boundary condition on the stress-free direction:
+\begin{equation}
+    p = -\Bigl(2\,\pd{\Psi}{I_{1}}
+        + 2\,\pd{\Psi}{I_{2}}\bigl(I_{1} - C_{33}\bigr)\Bigr)\,C_{33}.
+    \label{eq:pressure}
+\end{equation}
+The first Piola--Kirchhoff (nominal) stress follows as
+$\bP = \bF\,\bS$.
+
+\subsection{Nominal Stress for Each Test Mode}
+
+Substituting the test-specific deformation gradients into
+\cref{eq:S,eq:pressure} yields explicit expressions for the nominal
+stress component $P_{11}$:
+
+\begin{align}
+    P_{11}^{\mathrm{UT}} &= 2\,\pd{\Psi}{I_{1}}\,\lambda
+                           - 2\,\pd{\Psi}{I_{2}}\,\lambda^{-2},
+    \label{eq:P11_UT}\\[4pt]
+    P_{11}^{\mathrm{ET}} &= 2\,\pd{\Psi}{I_{1}}\,\lambda
+                           + 2\,\pd{\Psi}{I_{2}}\bigl(\lambda^{3}-\lambda^{-3}\bigr),
+    \label{eq:P11_ET}\\[4pt]
+    P_{11}^{\mathrm{PS}} &= 2\,\pd{\Psi}{I_{1}}\,\lambda
+                           - 2\,\pd{\Psi}{I_{2}}\,\lambda^{-3}.
+    \label{eq:P11_PS}
+\end{align}
+
+\subsection{Ground-Truth Strain Energy by Integration}
+
+The ground-truth strain energy is obtained from experimental
+stress--stretch data via trapezoidal integration:
+\begin{equation}
+    \Psi_{i} = \Psi_{i-1}
+             + \frac{P_{11,i}+P_{11,i-1}}{2}
+               \cdot \frac{\lambda_{i}-\lambda_{i-1}}
+                          {\tfrac{1}{2}(\lambda_{i}+\lambda_{i-1})},
+    \qquad \Psi_{0}=0.
+    \label{eq:energy_integration}
+\end{equation}
+
+\subsection{Convexity Requirements}
+
+Thermodynamic stability requires that the Hessian of $\Psi$ with
+respect to the invariants is positive semi-definite.  Denoting
+\begin{equation}
+    H =
+    \begin{pmatrix}
+        \pdd{\Psi}{I_{1}} & \pddm{\Psi}{I_{1}}{I_{2}} \\[4pt]
+        \pddm{\Psi}{I_{2}}{I_{1}} & \pdd{\Psi}{I_{2}}
+    \end{pmatrix},
+\end{equation}
+the leading principal minors (LPMs) must satisfy
+\begin{equation}
+    \mathrm{LPM}_{1} = \pdd{\Psi}{I_{1}} \geq 0,
+    \qquad
+    \mathrm{LPM}_{2} = \pdd{\Psi}{I_{1}}\,\pdd{\Psi}{I_{2}}
+                      - \Bigl(\pddm{\Psi}{I_{1}}{I_{2}}\Bigr)^{\!2} \geq 0.
+    \label{eq:lpm}
+\end{equation}
+Additionally, the Hessian must be symmetric:
+$\pddm{\Psi}{I_{1}}{I_{2}} = \pddm{\Psi}{I_{2}}{I_{1}}$.
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Neural Network Architecture}
+\label{sec:architecture}
+
+\subsection{Network Topology}
+
+The neural network is a fully connected feedforward network with
+architecture $[2,\,8,\,3]$:
+
+\begin{itemize}[nosep]
+    \item \textbf{Input layer} (2 neurons): normalised strain invariants
+          $\bar{I}_{1}$, $\bar{I}_{2}$.
+    \item \textbf{Hidden layer} (8 neurons): sigmoid activation
+          $\sigma(z) = 1/(1+e^{-z})$.
+    \item \textbf{Output layer} (3 neurons, linear activation):
+    \begin{enumerate}[nosep]
+        \item $\bar{\Psi}$ --- normalised strain energy,
+        \item $\partial\Psi/\partial I_{1}$ --- first derivative
+              w.r.t.\ $I_{1}$,
+        \item $\partial\Psi/\partial I_{2}$ --- first derivative
+              w.r.t.\ $I_{2}$.
+    \end{enumerate}
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    neuron/.style={circle, draw, minimum size=8mm, inner sep=0pt,
+                   font=\small},
+    layer/.style={rectangle, rounded corners=3pt, draw=gray!60,
+                  fill=gray!8, inner sep=6pt},
+    >=Stealth
+]
+% --- Input layer ---
+\node[neuron, fill=blue!15] (i1) at (0, 1) {$\bar{I}_1$};
+\node[neuron, fill=blue!15] (i2) at (0,-1) {$\bar{I}_2$};
+
+% --- Hidden layer ---
+\foreach \j [count=\k] in {3.5, 2.5, 1.5, 0.5, -0.5, -1.5, -2.5, -3.5} {
+    \node[neuron, fill=orange!20] (h\k) at (3.5, \j) {};
+}
+
+% --- Output layer ---
+\node[neuron, fill=green!20] (o1) at (7, 2)  {$\bar{\Psi}$};
+\node[neuron, fill=green!20] (o2) at (7, 0)  {$\Psi_1$};
+\node[neuron, fill=green!20] (o3) at (7,-2)  {$\Psi_2$};
+
+% --- Connections input -> hidden ---
+\foreach \i in {i1, i2} {
+    \foreach \j in {1,...,8} {
+        \draw[->, gray!60] (\i) -- (h\j);
+    }
+}
+
+% --- Connections hidden -> output ---
+\foreach \j in {1,...,8} {
+    \foreach \o in {o1, o2, o3} {
+        \draw[->, gray!60] (h\j) -- (\o);
+    }
+}
+
+% --- Labels ---
+\node[above=3mm of i1, font=\footnotesize\bfseries] {Input};
+\node[above=3mm of h1, font=\footnotesize\bfseries] {Hidden (sigmoid)};
+\node[above=3mm of o1, font=\footnotesize\bfseries] {Output (linear)};
+
+\end{tikzpicture}
+\caption{Architecture of the hyperelastic neural network $[2,\,8,\,3]$.
+$\Psi_1 \equiv \partial\Psi/\partial I_1$,
+$\Psi_2 \equiv \partial\Psi/\partial I_2$.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Convexity Enforcement via Output Squaring}
+
+When convexity is imposed, the raw network outputs for the derivatives
+are \emph{squared} before use:
+\begin{equation}
+    \pd{\Psi}{I_{k}} = \bigl(\hat{y}_{k}\bigr)^{2}
+    \cdot \frac{\sigma_{\Psi}}{\sigma_{I_{k}}},
+    \qquad k \in \{1,2\},
+    \label{eq:squaring}
+\end{equation}
+where $\hat{y}_{k}$ is the raw network output and $\sigma_{\Psi}$,
+$\sigma_{I_{k}}$ are normalisation standard deviations.  Squaring
+guarantees $\partial\Psi/\partial I_{k} \geq 0$, which is a necessary
+condition for the Baker--Ericksen inequalities (material stability).
+
+\subsection{Normalisation}
+
+All inputs and targets are standardised using mean--standard deviation
+normalisation computed from the training data:
+\begin{equation}
+    \bar{I}_{k} = \frac{I_{k} - \mu_{I_{k}}}{\sigma_{I_{k}}},
+    \qquad
+    \bar{\Psi} = \frac{\Psi - \mu_{\Psi}}{\sigma_{\Psi}}.
+\end{equation}
+The normalisation factors $\{\mu_{I_1}, \sigma_{I_1}, \mu_{I_2},
+\sigma_{I_2}, \mu_{\Psi}, \sigma_{\Psi}\}$ are stored alongside
+each trained model to ensure consistent inference.
+
+\subsection{Implementation}
+
+The network is implemented in PyTorch as a \texttt{nn.Module}:
+
+\begin{lstlisting}[caption={Core neural network class.},label=lst:nn]
+class HyperelasticNN(nn.Module):
+    def __init__(self, layer_sizes):  # e.g. [2, 8, 3]
+        super().__init__()
+        layers = []
+        for i in range(len(layer_sizes) - 2):
+            layers.append(nn.Linear(layer_sizes[i], layer_sizes[i+1]))
+            layers.append(nn.Sigmoid())
+        layers.append(nn.Linear(layer_sizes[-2], layer_sizes[-1]))
+        self.network = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.network(x)
+\end{lstlisting}
+
+All computations use \texttt{float64} precision to maintain numerical
+stability in Hessian and gradient calculations.
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Physics-Informed Loss Function}
+\label{sec:loss}
+
+The total loss is a weighted combination of data-fidelity terms and
+physics-constraint penalties.
+
+\subsection{Loss Components}
+
+\paragraph{Stress loss.}
+Mean squared error between the predicted and experimental nominal
+stress:
+\begin{equation}
+    \mathcal{L}_{\sigma} = \sum_{i}
+    \bigl(P_{11,i}^{\mathrm{pred}} - P_{11,i}^{\mathrm{exp}}\bigr)^{2}.
+\end{equation}
+
+\paragraph{Energy loss.}
+Mean squared error on the strain energy prediction and on the
+consistency between network-output derivatives and autograd-computed
+derivatives:
+\begin{equation}
+    \mathcal{L}_{\Psi} = \sum_{i}
+    \bigl(\bar{\Psi}_{i}^{\mathrm{pred}} - \bar{\Psi}_{i}^{\mathrm{gt}}\bigr)^{2}
+    + \sum_{i}\sum_{k=1}^{2}
+    \Bigl(\pd{\Psi}{I_{k}}\Bigg|_{\mathrm{NN}}
+        - \pd{\Psi}{I_{k}}\Bigg|_{\mathrm{autograd}}\Bigr)^{\!2}.
+\end{equation}
+
+\paragraph{Symmetry loss.}
+Enforces symmetry of the Hessian matrix:
+\begin{equation}
+    \mathcal{L}_{\mathrm{symm}} = \sum_{i}
+    \Bigl|\pddm{\Psi}{I_{1}}{I_{2}}\bigg|_{i}
+        - \pddm{\Psi}{I_{2}}{I_{1}}\bigg|_{i}\Bigr|.
+\end{equation}
+
+\paragraph{Convexity loss.}
+Penalises violations of the leading principal minor conditions
+(\cref{eq:lpm}):
+\begin{equation}
+    \mathcal{L}_{\mathrm{conv}} = \sum_{i}
+    \max\bigl(-\mathrm{LPM}_{1,i},\;0\bigr)
+    + \sum_{i}
+    \max\bigl(-\mathrm{LPM}_{2,i},\;0\bigr).
+\end{equation}
+
+\subsection{Multi-Fidelity Weighting}
+
+The framework supports mixed high-fidelity (HF) and low-fidelity (LF)
+data with separate weighting.  The total loss is:
+\begin{equation}
+    \mathcal{L} = \alpha_{\mathrm{hf}}\!\bigl(
+        \alpha_{2}\,\mathcal{L}_{\sigma}^{\mathrm{hf}}
+      + \alpha_{1}\,\mathcal{L}_{\Psi}^{\mathrm{hf}}\bigr)
+    + \alpha_{2}\,\mathcal{L}_{\sigma}^{\mathrm{lf}}
+    + \alpha_{1}\,\mathcal{L}_{\Psi}^{\mathrm{lf}}
+    + \alpha_{3}\!\bigl(\mathcal{L}_{\mathrm{symm}}
+                       +\mathcal{L}_{\mathrm{conv}}\bigr),
+    \label{eq:total_loss}
+\end{equation}
+with default weights listed in \cref{tab:weights}.
+
+\begin{table}[h]
+\centering
+\caption{Default loss function weights.}
+\label{tab:weights}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Symbol} & \textbf{Description} & \textbf{Default value} \\
+\midrule
+$\alpha_{1}$          & Energy loss weight            & 1.0   \\
+$\alpha_{2}$          & Stress loss weight            & 5.0   \\
+$\alpha_{3}$          & Physics constraint weight     & 0.001 \\
+$\alpha_{\mathrm{hf}}$ & High-fidelity multiplier    & 10    \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Training Methodology}
+\label{sec:training}
+
+\subsection{Data Preprocessing Pipeline}
+
+The training pipeline follows these steps for each dataset:
+
+\begin{enumerate}[nosep]
+    \item \textbf{Load} stretch $\lambda$ and nominal stress $P_{11}$
+          from \texttt{.npy} files.
+    \item \textbf{Infer} the test type (UT/ET/PS) from the dataset name.
+    \item \textbf{Construct} the diagonal deformation gradient $\bF$
+          (\cref{tab:deformation}).
+    \item \textbf{Compute} $\bC = \bF^{\!\top}\bF$, its inverse
+          $\bC^{-1}$, and the invariants $I_{1}$, $I_{2}$.
+    \item \textbf{Verify} incompressibility:
+          $\det\bF \approx 1$.
+    \item \textbf{Integrate} the ground-truth energy
+          $\Psi_{\mathrm{gt}}$ via \cref{eq:energy_integration}.
+    \item \textbf{Normalise} $I_{1}$, $I_{2}$, and
+          $\Psi_{\mathrm{gt}}$ to zero mean and unit variance.
+\end{enumerate}
+
+\subsection{Optimiser and Scheduling}
+
+\begin{itemize}[nosep]
+    \item \textbf{Optimiser:} Adam with default learning rate
+          $\eta = 0.01$.
+    \item \textbf{Batch size:} $\min(128, N_{\mathrm{data}})$.
+    \item \textbf{Scheduler (optional):}
+          \texttt{ReduceLROnPlateau} with factor~$0.5$,
+          patience~$100$ epochs, minimum LR~$10^{-6}$.
+    \item \textbf{Epochs:} 10\,000 (default); configurable.
+\end{itemize}
+
+\subsection{Transfer Learning}
+
+Pre-trained weights from dense synthetic data (e.g.\ spline-interpolated
+curves with 500 points) can be loaded to initialise the network before
+fine-tuning on sparse experimental data.  When resuming, the learning
+rate is scaled by a configurable factor (default $0.1$) to prevent
+catastrophic forgetting:
+\begin{equation}
+    \eta_{\mathrm{fine\text{-}tune}} = \eta_{\mathrm{base}} \times s_{\mathrm{lr}}.
+\end{equation}
+
+\subsection{Training Algorithm}
+
+\begin{algorithm}[h]
+\caption{Physics-informed training loop}
+\label{alg:training}
+\begin{algorithmic}[1]
+\Require Dataset $(X, Y)$, architecture NN, hyperparameters
+\State Compute $\bF$, $\bC$, $\bC^{-1}$, $I_1$, $I_2$, $\Psi_{\mathrm{gt}}$
+\State Normalise inputs and targets
+\State Initialise \textsc{HyperelasticNN}(NN), optimiser, loss function
+\For{epoch $= 1$ \textbf{to} $N_{\mathrm{epoch}}$}
+    \For{each mini-batch $(\bm{x}_b, \bm{y}_b, \bm{idx}_b)$}
+        \State $\hat{\bm{y}} \gets \text{model}(\bm{x}_b)$
+        \State Compute $\bP^{\mathrm{pred}}$ from $\hat{\bm{y}}$ via \cref{eq:S}
+        \State Compute autograd derivatives $\nabla_{\bm{x}}\Psi$
+        \State Compute Hessian entries via second-order autograd
+        \State $\mathcal{L} \gets$ \cref{eq:total_loss}
+        \State Backpropagate and update parameters
+    \EndFor
+    \State Update learning rate scheduler (if active)
+\EndFor
+\State \Return trained model, history, validation metrics
+\end{algorithmic}
+\end{algorithm}
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Experimental Data}
+\label{sec:data}
+
+\subsection{Treloar's Data}
+
+The primary training and validation data comes from Treloar's classical
+experiments on vulcanised natural rubber, stored as CSV files with
+columns \texttt{F11} (stretch) and \texttt{P11} (nominal stress in MPa).
+
+\begin{table}[h]
+\centering
+\caption{Summary of Treloar's experimental datasets.}
+\label{tab:treloar}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Test mode} & \textbf{Data points} & \textbf{Stretch range} & \textbf{Stress range (MPa)} \\
+\midrule
+Uniaxial Tension (UT) & 26 & $1.00$--$7.69$ & $0.00$--$6.33$ \\
+Equibiaxial Tension (ET) & 18 & $1.00$--$4.45$ & ---            \\
+Pure Shear (PS)          & 15 & $1.00$--$4.99$ & ---            \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Synthetic Data Generation}
+
+Two strategies are used to generate dense training data from the sparse
+experimental measurements:
+
+\paragraph{Model-based generation.}
+Classical constitutive models are fitted to the experimental data using
+differential evolution optimisation, then sampled at high density:
+\begin{itemize}[nosep]
+    \item \textbf{Neo-Hookean:}
+          $\Psi = C_{1}(I_{1}-3)$
+    \item \textbf{Mooney--Rivlin:}
+          $\Psi = C_{1}(I_{1}-3) + C_{2}(I_{2}-3)$
+    \item \textbf{Yeoh:}
+          $\Psi = C_{1}(I_{1}-3) + C_{2}(I_{1}-3)^{2} + C_{3}(I_{1}-3)^{3}$
+\end{itemize}
+
+\paragraph{Model-free curve fitting.}
+Multiple interpolation and regression methods are applied directly to
+the stress--stretch data:
+\begin{itemize}[nosep]
+    \item Cubic spline (\texttt{UnivariateSpline}) with oscillation penalty
+    \item PCHIP (piecewise cubic Hermite interpolation)
+    \item Akima interpolation
+    \item Polynomial regression (degree 3--5)
+    \item Exponential fit: $P = a\,e^{b\lambda}+c$
+    \item Power-law fit: $P = a\,\lambda^{b}$
+\end{itemize}
+The best method is selected automatically based on residual error and
+oscillation penalty.  Dense samples of 100, 200, or 500 points are
+generated for pre-training.
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Ensemble Training}
+\label{sec:ensemble}
+
+To assess model variability and robustness, an ensemble training
+framework trains $N$ independent models per dataset, each initialised
+with a different random seed.
+
+For each dataset and seed combination, the framework:
+\begin{enumerate}[nosep]
+    \item trains a full model using \texttt{train\_single\_model()};
+    \item records final loss values and validation metrics;
+    \item selects the best model by $R^{2}$ score.
+\end{enumerate}
+
+Post-training analysis computes statistics (mean, standard deviation,
+min, max) across all runs for:
+\begin{itemize}[nosep]
+    \item total loss, stress loss, symmetry loss, convexity loss;
+    \item validation $R^{2}$, MSE, MAE.
+\end{itemize}
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Model Validation}
+\label{sec:validation}
+
+Trained models are validated by comparing predicted stress--stretch
+curves against Treloar's experimental data.  The validation procedure:
+
+\begin{enumerate}[nosep]
+    \item Generates a dense stretch grid $\lambda \in [\lambda_{\min},
+          \lambda_{\max}]$ with 100 points.
+    \item Constructs the deformation gradient, computes $\bC$, $I_{1}$,
+          $I_{2}$.
+    \item Normalises invariants using stored normalisation factors.
+    \item Performs a forward pass through the trained network.
+    \item Computes nominal stress $P_{11}$ via the constitutive relation.
+    \item Interpolates predictions onto experimental stretch values.
+    \item Computes error metrics.
+\end{enumerate}
+
+\subsection{Error Metrics}
+
+\begin{align}
+    \mathrm{MSE} &= \frac{1}{N}\sum_{i=1}^{N}
+        \bigl(P_{11,i}^{\mathrm{exp}} - P_{11,i}^{\mathrm{pred}}\bigr)^{2},\\[4pt]
+    \mathrm{MAE} &= \frac{1}{N}\sum_{i=1}^{N}
+        \bigl|P_{11,i}^{\mathrm{exp}} - P_{11,i}^{\mathrm{pred}}\bigr|,\\[4pt]
+    R^{2} &= 1 - \frac{\sum_{i}(P_{11,i}^{\mathrm{exp}} - P_{11,i}^{\mathrm{pred}})^{2}}
+                       {\sum_{i}(P_{11,i}^{\mathrm{exp}} - \bar{P}_{11}^{\mathrm{exp}})^{2}}.
+\end{align}
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Software Architecture}
+\label{sec:software}
+
+\subsection{Project Structure}
+
+The codebase is organised as follows:
+
+\begin{table}[h]
+\centering
+\caption{Main source files and their roles.}
+\label{tab:files}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{File} & \textbf{Description} \\
+\midrule
+\texttt{pytorch\_hyperelastic.py}    & Main training script (PyTorch) \\
+\texttt{mechanics.py}                & Nominal stress computation utility \\
+\texttt{visualization.py}            & Plotting functions (stress, energy, contours) \\
+\texttt{ensemble\_training.py}       & Multi-seed ensemble training \\
+\texttt{synthetic\_data\_generator.py} & Analytical model data generation \\
+\texttt{curve\_fitting\_generator.py}  & Model-free curve densification \\
+\texttt{validate\_models.py}         & Standalone model evaluation \\
+\texttt{analyze\_invariants.py}      & Invariant computation diagnostics \\
+\texttt{nnmat.ipynb}                 & TensorFlow/Keras reference notebook \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Directories}
+
+\begin{table}[h]
+\centering
+\caption{Data directory organisation.}
+\label{tab:dirs}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Directory} & \textbf{Contents} \\
+\midrule
+\texttt{training\_data/}          & Sparse Treloar experimental data (\texttt{.npy}) \\
+\texttt{training\_data\_curves/}  & Dense spline-interpolated data (100/200/500 pts) \\
+\texttt{training\_data\_synthetic/} & Analytical model synthetic data \\
+\texttt{savednet/}                & Timestamped model checkpoints \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Model Checkpoint Format}
+
+Each saved checkpoint (\texttt{.pth}) contains:
+\begin{itemize}[nosep]
+    \item \texttt{model\_state\_dict}: PyTorch network weights
+    \item \texttt{norm\_factors}: normalisation statistics
+          $\{\mu_{I_1}, \sigma_{I_1}, \mu_{I_2}, \sigma_{I_2},
+          \mu_\Psi, \sigma_\Psi\}$
+    \item \texttt{architecture}: layer size list (e.g.\ $[2,8,3]$)
+    \item \texttt{validation\_metrics}: MSE, MAE, $R^2$, and
+          predicted/experimental curves
+\end{itemize}
+
+\subsection{Dependencies}
+
+\begin{table}[h]
+\centering
+\caption{Core software dependencies.}
+\label{tab:deps}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Package} & \textbf{Version} \\
+\midrule
+PyTorch       & $\geq$ 2.0.0 \\
+NumPy         & $\geq$ 1.24.0 \\
+Matplotlib    & $\geq$ 3.6.0 \\
+Pandas        & $\geq$ 1.5.0 \\
+scikit-learn  & $\geq$ 1.2.0 \\
+Python        & $\geq$ 3.11 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Usage}
+\label{sec:usage}
+
+\subsection{Basic Training}
+
+\begin{lstlisting}[language=bash, caption={Training commands.}]
+# Single-dataset training (100 epochs, quick test)
+uv run python pytorch_hyperelastic.py --datasets UT --epochs 100 --lr 0.01
+
+# Full production run (3 datasets, 10k epochs, LR scheduler)
+uv run python pytorch_hyperelastic.py \
+    --datasets UT ET PS --epochs 10000 --lr 0.01 --scheduler
+
+# Transfer learning: pre-train on dense data, fine-tune on sparse
+uv run python pytorch_hyperelastic.py \
+    --datasets UT_curve_fit_500pts --epochs 150 --lr 0.01
+uv run python pytorch_hyperelastic.py \
+    --datasets UT --epochs 150 --lr 0.01 --lr-scale 0.1 \
+    --resume-path savednet/<timestamp>/UT_curve_fit_500pts_42.pth
+\end{lstlisting}
+
+\subsection{Ensemble Training}
+
+\begin{lstlisting}[language=bash, caption={Ensemble training.}]
+python ensemble_training.py --n_runs 5 --datasets UT ET PS --epochs 5000
+\end{lstlisting}
+
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Conclusions}
+\label{sec:conclusions}
+
+This project demonstrates that a compact feedforward neural network
+($2 \to 8 \to 3$) can learn the strain energy density function of
+incompressible hyperelastic materials directly from experimental data,
+while respecting fundamental thermodynamic constraints.
+
+The key contributions of this implementation are:
+
+\begin{enumerate}[nosep]
+    \item \textbf{Physics-informed training} that embeds convexity and
+          Hessian symmetry constraints directly into the loss function,
+          ensuring material stability without post-hoc corrections.
+
+    \item \textbf{Multi-output architecture} that simultaneously
+          predicts $\Psi$, $\partial\Psi/\partial I_1$, and
+          $\partial\Psi/\partial I_2$, with consistency enforced
+          through autograd verification.
+
+    \item \textbf{Transfer learning pipeline} enabling pre-training on
+          dense synthetic or interpolated data followed by fine-tuning
+          on sparse experimental measurements.
+
+    \item \textbf{Ensemble training} for uncertainty quantification and
+          robust model selection across multiple random initialisations.
+
+    \item \textbf{Modular software design} separating the neural network
+          model, constitutive mechanics, training logic, data generation,
+          and visualisation into distinct, reusable components.
+\end{enumerate}
+
+The framework provides a flexible foundation for extending to
+anisotropic materials, compressible formulations, or more complex
+network architectures while maintaining the physics-informed approach
+that ensures physically meaningful predictions.
+
+
+% ══════════════════════════════════════════════════════════════════════
+\appendix
+
+\section{Command-Line Arguments}
+\label{app:cli}
+
+\begin{table}[h]
+\centering
+\caption{Command-line arguments for \texttt{pytorch\_hyperelastic.py}.}
+\label{tab:cli}
+\begin{tabular}{@{}llp{6cm}@{}}
+\toprule
+\textbf{Argument} & \textbf{Default} & \textbf{Description} \\
+\midrule
+\texttt{-{}-datasets}    & UT ET PS & Space-separated list of dataset names \\
+\texttt{-{}-epochs}      & 10\,000  & Number of training epochs \\
+\texttt{-{}-lr}          & 0.01     & Base learning rate \\
+\texttt{-{}-scheduler}   & off      & Enable ReduceLROnPlateau \\
+\texttt{-{}-resume-path} & None     & Path to pre-trained \texttt{.pth} checkpoint \\
+\texttt{-{}-lr-scale}    & 1.0      & LR scale factor for fine-tuning \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\end{document}
